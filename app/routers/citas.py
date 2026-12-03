@@ -3,13 +3,14 @@ from decimal import Decimal
 import re
 import unicodedata
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import ValidationError
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
 from ..database import get_db
+from ..email_service import enviar_cancelacion_cita, enviar_confirmacion_cita
 from .crud import commit_or_409, flush_or_409, get_or_404
 
 router = APIRouter(prefix="/citas", tags=["Citas"])
@@ -237,7 +238,11 @@ def obtener(id_cita: int, db: Session = Depends(get_db)):
 
 
 @router.post("/", response_model=schemas.CitaOut, status_code=201)
-def crear(data: schemas.CitaCreate, db: Session = Depends(get_db)):
+def crear(
+    data: schemas.CitaCreate,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     detalles = data.detalles
     if detalles is None and data.selecciones is None:
         detalles = [schemas.CitaDetalleIn(**data.model_dump(include={
@@ -250,16 +255,37 @@ def crear(data: schemas.CitaCreate, db: Session = Depends(get_db)):
     obj = models.Cita(**data.model_dump(exclude={"selecciones", "detalles", "precio_total"}))
     obj.precio_total = precio_total
     _sincronizar_cabecera(obj, tramos)
+    cliente = db.get(models.Cliente, obj.cliente_id)
+    estado = db.get(models.Estado, obj.estado_id)
+    correo_cliente = cliente.correo if cliente else None
+    nombre_cliente = cliente.nombre_completo if cliente else ""
+    enviar_confirmacion = bool(
+        correo_cliente and estado and estado.nombre.lower() != "cancelada"
+    )
     db.add(obj)
     flush_or_409(db)
     _guardar_desglose(db, obj, selecciones)
     commit_or_409(db)
     db.refresh(obj)
+    if correo_cliente and enviar_confirmacion:
+        background_tasks.add_task(
+            enviar_confirmacion_cita,
+            correo_cliente,
+            nombre_cliente,
+            obj.id_cita,
+            obj.fecha_hora_inicio,
+            obj.fecha_hora_fin,
+        )
     return obj
 
 
 @router.patch("/{id_cita}", response_model=schemas.CitaOut)
-def actualizar(id_cita: int, data: schemas.CitaUpdate, db: Session = Depends(get_db)):
+def actualizar(
+    id_cita: int,
+    data: schemas.CitaUpdate,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     obj = db.query(models.Cita).filter(models.Cita.id_cita == id_cita).with_for_update().first()
     if obj is None:
         raise HTTPException(404, "Cita no encontrado")
@@ -268,6 +294,22 @@ def actualizar(id_cita: int, data: schemas.CitaUpdate, db: Session = Depends(get
     detalles = data.detalles
     selecciones = data.selecciones
     actuales = list(obj.detalles)
+
+    aviso_cancelacion = None
+    if "estado_id" in values and values["estado_id"] != obj.estado_id:
+        estado_anterior = db.get(models.Estado, obj.estado_id)
+        estado_nuevo = db.get(models.Estado, values["estado_id"])
+        if (
+            estado_anterior and estado_nuevo
+            and estado_anterior.nombre.lower() != "cancelada"
+            and estado_nuevo.nombre.lower() == "cancelada"
+        ):
+            cliente = db.get(models.Cliente, obj.cliente_id)
+            if cliente and cliente.correo:
+                aviso_cancelacion = (
+                    cliente.correo, cliente.nombre_completo, obj.id_cita,
+                    obj.fecha_hora_inicio, obj.fecha_hora_fin,
+                )
 
     if detalles is not None and _detalles_iguales(actuales, detalles):
         detalles = None
@@ -312,6 +354,8 @@ def actualizar(id_cita: int, data: schemas.CitaUpdate, db: Session = Depends(get
         setattr(obj, campo, valor)
     commit_or_409(db)
     db.refresh(obj)
+    if aviso_cancelacion:
+        background_tasks.add_task(enviar_cancelacion_cita, *aviso_cancelacion)
     return obj
 
 

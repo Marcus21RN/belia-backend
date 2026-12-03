@@ -36,6 +36,8 @@ estructuradas para las interfaces que consumen la API.
 - **Pydantic** para validar y estructurar los datos de entrada y salida.
 - **JWT** para la autenticación de empleados.
 - **Cloudinary** para el almacenamiento de imágenes del inventario.
+- **Brevo** para el envío de confirmaciones y cancelaciones de citas por correo
+  electrónico.
 
 ## Organización del código
 
